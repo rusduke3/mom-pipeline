@@ -24,19 +24,27 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from app.config import (
     BASE_DIR,
     KAFKA_BOOTSTRAP,
-    KAFKA_TOPIC,
+    KAFKA_TOPIC_TASKS,
     REDIS_URL,
     TEMP_MEDIA_DIR,
-    AUTH_USER,
-    AUTH_PASS,
+    WEB_ADMIN_USER,
+    WEB_ADMIN_PASSWORD,
     GUEST_USER,
     GUEST_PASS,
+    MAX_UPLOAD_MB,
+    ALLOWED_EXTENSIONS,
+    UPLOAD_CHUNK_SIZE,
+    AUTH_MAX_FAILS,
+    AUTH_FAIL_WINDOW_SEC,
+    AUTH_BAN_SEC,
+    REDIS_KEY_PREFIX_TASK,
+    REDIS_KEY_PREFIX_AUTH_FAIL,
+    REDIS_KEY_PREFIX_AUTH_BAN,
 )
 
 # Ограничения на размер и формат загружаемых записей встреч
-MAX_FILE_SIZE_MB = 150
+MAX_FILE_SIZE_MB = MAX_UPLOAD_MB
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
-ALLOWED_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".mp3", ".wav", ".m4a", ".ogg", ".flac"}
 
 TEMP_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="Enterprise MoM Pipeline")
@@ -48,8 +56,8 @@ kafka_producer = Producer({"bootstrap.servers": KAFKA_BOOTSTRAP})
 def verify_auth(request: Request, credentials: HTTPBasicCredentials = Depends(security)) -> str:
     """Проверяет Basic Auth с защитой от timing-атак и блокировкой перебора паролей в Redis."""
     client_ip = request.headers.get("X-Real-IP") or (request.client.host if request.client else "unknown")
-    ban_key = f"auth_ban:{client_ip}"
-    fail_key = f"auth_fail:{client_ip}"
+    ban_key = f"{REDIS_KEY_PREFIX_AUTH_BAN}{client_ip}"
+    fail_key = f"{REDIS_KEY_PREFIX_AUTH_FAIL}{client_ip}"
 
     if rdb.exists(ban_key):
         raise HTTPException(
@@ -58,8 +66,8 @@ def verify_auth(request: Request, credentials: HTTPBasicCredentials = Depends(se
         )
 
     admin_ok = (
-        secrets.compare_digest(credentials.username.encode("utf8"), AUTH_USER.encode("utf8"))
-        and secrets.compare_digest(credentials.password.encode("utf8"), AUTH_PASS.encode("utf8"))
+        secrets.compare_digest(credentials.username.encode("utf8"), WEB_ADMIN_USER.encode("utf8"))
+        and secrets.compare_digest(credentials.password.encode("utf8"), WEB_ADMIN_PASSWORD.encode("utf8"))
     )
     guest_ok = bool(GUEST_USER and GUEST_PASS) and (
         secrets.compare_digest(credentials.username.encode("utf8"), GUEST_USER.encode("utf8"))
@@ -68,9 +76,9 @@ def verify_auth(request: Request, credentials: HTTPBasicCredentials = Depends(se
 
     if not (admin_ok or guest_ok):
         fails = rdb.incr(fail_key)
-        rdb.expire(fail_key, 600)
-        if fails >= 5:
-            rdb.setex(ban_key, 900, "1")
+        rdb.expire(fail_key, AUTH_FAIL_WINDOW_SEC)
+        if fails >= AUTH_MAX_FAILS:
+            rdb.setex(ban_key, AUTH_BAN_SEC, "1")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Auth failed",
@@ -120,7 +128,7 @@ async def create_task(
     total_bytes = 0
     try:
         with target_path.open("wb") as buf:
-            while chunk := file.file.read(1024 * 1024):
+            while chunk := file.file.read(UPLOAD_CHUNK_SIZE):
                 total_bytes += len(chunk)
                 if total_bytes > MAX_FILE_SIZE_BYTES:
                     raise HTTPException(
@@ -144,9 +152,9 @@ async def create_task(
         "meeting_context": (meeting_context or "").strip(),
         "force_recompute": bool(force_recompute),
     }
-    rdb.hset(f"task:{task_id}", mapping={"status": "queued", "route": route, "stage": "В очереди Kafka"})
+    rdb.hset(f"{REDIS_KEY_PREFIX_TASK}{task_id}", mapping={"status": "queued", "route": route, "stage": "В очереди Kafka"})
     kafka_producer.produce(
-        KAFKA_TOPIC,
+        KAFKA_TOPIC_TASKS,
         key=task_id.encode("utf-8"),
         value=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
     )
@@ -157,7 +165,7 @@ async def create_task(
 @app.get("/api/tasks/{task_id}")
 async def get_task(task_id: str, user: str = Depends(verify_auth)):
     """Возвращает текущий статус обработки или готовый протокол из Redis."""
-    data = rdb.hgetall(f"task:{task_id}")
+    data = rdb.hgetall(f"{REDIS_KEY_PREFIX_TASK}{task_id}")
     if not data:
         raise HTTPException(status_code=404, detail="Not found")
     return data
@@ -166,7 +174,7 @@ async def get_task(task_id: str, user: str = Depends(verify_auth)):
 @app.get("/api/tasks/{task_id}/transcript")
 async def download_transcript(task_id: str, user: str = Depends(verify_auth)):
     """Формирует и отдаёт текстовый файл (.txt) со стенограммой и списком участников."""
-    data = rdb.hgetall(f"task:{task_id}")
+    data = rdb.hgetall(f"{REDIS_KEY_PREFIX_TASK}{task_id}")
     if not data:
         raise HTTPException(status_code=404, detail="Not found")
     transcript = data.get("transcript", "").strip()

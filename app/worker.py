@@ -35,22 +35,50 @@ from faster_whisper import WhisperModel
 from app.config import (
     REDIS_URL,
     KAFKA_BOOTSTRAP,
-    KAFKA_TOPIC,
-    KAFKA_DLQ_TOPIC,
-    KAFKA_GROUP,
+    KAFKA_TOPIC_TASKS,
+    KAFKA_TOPIC_DLQ,
+    KAFKA_CONSUMER_GROUP,
+    KAFKA_MAX_POLL_INTERVAL_MS,
+    KAFKA_AUTO_OFFSET_RESET,
     TEMP_MEDIA_DIR,
     FFMPEG_BIN,
     FFPROBE_BIN,
     OLLAMA_API_BASE,
     OLLAMA_MODEL,
-    VLM_MODEL_ID,
-    WHISPER_MODEL_ID,
+    OLLAMA_VLM_MODEL,
+    WHISPER_MODEL_DIR,
+    OLLAMA_VLM_TIMEOUT_SEC,
+    OLLAMA_CHAT_TIMEOUT_SEC,
+    OLLAMA_NUM_PREDICT,
+    OLLAMA_NUM_CTX_STEPS,
+    LLM_TEMPERATURE,
     OPENROUTER_MODEL,
     OPENROUTER_BASE_URL,
     OPENROUTER_API_KEY,
+    OPENROUTER_MODEL_CANDIDATES,
     OPENROUTER_PROXY_URL,
+    OPENROUTER_TIMEOUT_SEC,
     PARTICIPANT_RULES,
     SYSTEM_PROMPT_MOM,
+    CACHE_TTL_SEC,
+    MAX_RETRIES,
+    RETRY_BACKOFF_SEC,
+    WHISPER_DEVICE,
+    WHISPER_COMPUTE_TYPE,
+    ASR_LANGUAGE,
+    ASR_BEAM_SIZE,
+    ASR_VAD_MIN_SILENCE_MS,
+    ASR_SAMPLE_RATE,
+    ASR_CHANNELS,
+    FRAME_SCALE,
+    FRAME_QUALITY,
+    MAX_FRAMES,
+    THREAD_POOL_WORKERS,
+    FFMPEG_STDERR_LIMIT,
+    REDIS_KEY_PREFIX_TASK,
+    REDIS_KEY_PREFIX_ASR_CACHE,
+    REDIS_KEY_PREFIX_AUTH_FAIL,
+    REDIS_KEY_PREFIX_AUTH_BAN,
 )
 
 # Прокидываем путь к встроенному бинарнику ffmpeg в переменную PATH
@@ -60,14 +88,18 @@ rdb = redis.Redis.from_url(REDIS_URL, decode_responses=True)
 dlq_producer = Producer({"bootstrap.servers": KAFKA_BOOTSTRAP})
 
 # Параметры кеширования, ретраев и фильтрации медиафайлов
-CACHE_TTL_SEC = 7 * 24 * 3600
-MAX_RETRIES = 3
 NON_RETRYABLE_ERRORS = ("Пустая стенограмма", "Invalid data found", "No such file", "Повреждённый медиафайл")
 AUDIO_EXTS = {".m4a", ".mp3", ".wav", ".ogg", ".flac", ".aac", ".wma"}
 VALID_ROUTES = {"nda", "public"}
-FFMPEG_STDERR_LIMIT = 2000
-NUM_CTX_STEPS = (4096, 8192, 16384, 32768)
-THREAD_POOL_WORKERS = 2
+
+# NUM_CTX_STEPS из env (csv)
+def _parse_num_ctx_steps(s: str):
+    try:
+        return tuple(int(x) for x in s.split(",") if x.strip().isdigit())
+    except Exception:
+        return (4096, 8192, 16384, 32768)
+
+NUM_CTX_STEPS = _parse_num_ctx_steps(OLLAMA_NUM_CTX_STEPS)
 
 
 def free_vram() -> None:
@@ -91,8 +123,8 @@ def get_whisper_model() -> WhisperModel:
     global _whisper_model
     with _whisper_lock:
         if _whisper_model is None:
-            print(f"Загрузка CTranslate2 Whisper ({WHISPER_MODEL_ID}) в GPU (int8_float16)...")
-            _whisper_model = WhisperModel(WHISPER_MODEL_ID, device="cuda", compute_type="int8_float16")
+            print(f"Загрузка CTranslate2 Whisper ({WHISPER_MODEL_DIR}) в {WHISPER_DEVICE} ({WHISPER_COMPUTE_TYPE})...")
+            _whisper_model = WhisperModel(WHISPER_MODEL_DIR, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE_TYPE)
         return _whisper_model
 
 
@@ -122,7 +154,7 @@ def extract_wav(src_path: Path) -> Path:
     """Извлекает звуковую дорожку в WAV (16 кГц, моно). Повреждённые файлы — фатальная ошибка."""
     wav_path = src_path.with_suffix(".wav")
     ffmpeg_exe = str(FFMPEG_BIN)
-    cmd = [ffmpeg_exe, "-hide_banner", "-y", "-i", str(src_path), "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", str(wav_path)]
+    cmd = [ffmpeg_exe, "-hide_banner", "-y", "-i", str(src_path), "-vn", "-acodec", "pcm_s16le", "-ar", str(ASR_SAMPLE_RATE), "-ac", str(ASR_CHANNELS), str(wav_path)]
     try:
         subprocess.run(
             cmd,
@@ -220,15 +252,15 @@ def extract_video_frames(src_path: Path, max_frames: int = 3) -> list[str]:
                 "-ss", f"{ts:.3f}",  # быстрый seek строго до -i
                 "-i", str(src_path),
                 "-frames:v", "1",
-                "-vf", "scale=1280:-1",
-                "-q:v", "4",
+                "-vf", f"scale={FRAME_SCALE}",
+                "-q:v", str(FRAME_QUALITY),
                 str(out_path),
             ]
             subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # nosec B603
     else:
         # Фолбэк: первые 60 секунд, если ffprobe недоступен
         frame_pattern = src_path.parent / f"{stem}_frame_%02d.jpg"
-        cmd = [ffmpeg_exe, "-hide_banner", "-y", "-i", str(src_path), "-vf", "fps=1/20,scale=1280:-1", "-frames:v", str(max_frames), "-q:v", "4", str(frame_pattern)]
+        cmd = [ffmpeg_exe, "-hide_banner", "-y", "-i", str(src_path), "-vf", f"fps=1/20,scale={FRAME_SCALE}", "-frames:v", str(MAX_FRAMES), "-q:v", str(FRAME_QUALITY), str(frame_pattern)]
         subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # nosec B603
 
     frames = []
@@ -245,10 +277,10 @@ def transcribe_audio_direct(wav_path: Path) -> str:
     model = get_whisper_model()
     segments, _ = model.transcribe(
         str(wav_path),
-        language="ru",
-        beam_size=5,
+        language=ASR_LANGUAGE,
+        beam_size=ASR_BEAM_SIZE,
         vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500},
+        vad_parameters={"min_silence_duration_ms": ASR_VAD_MIN_SILENCE_MS},
     )
     return "\n".join(seg.text.strip() for seg in segments if seg.text.strip())
 
@@ -256,7 +288,7 @@ def extract_participants_vlm(frames_b64: list[str]) -> str:
     """Отправляет скриншоты ВКС в локальную мультимодальную модель (VLM) для извлечения имён спикеров."""
     if not frames_b64:
         return ""
-    print(f"Распознавание участников на {len(frames_b64)} кадрах через {VLM_MODEL_ID}...")
+    print(f"Распознавание участников на {len(frames_b64)} кадрах через {OLLAMA_VLM_MODEL}...")
     prompt = (
         "Посмотри на скриншоты видеоконференции. Выпиши исключительно список имён, фамилий и ролей "
         "участников встречи, которые видны в подписях к окнам или в списке участников. "
@@ -266,14 +298,14 @@ def extract_participants_vlm(frames_b64: list[str]) -> str:
         resp = requests.post(  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-with-http.request-with-http
             f"{OLLAMA_API_BASE}/api/generate",
             json={
-                "model": VLM_MODEL_ID,
+                "model": OLLAMA_VLM_MODEL,
                 "prompt": prompt,
                 "images": frames_b64,
                 "stream": False,
                 "keep_alive": 0,  # Сразу выгружаем VLM из VRAM после ответа
-                "options": {"temperature": 0.1},
+                "options": {"temperature": LLM_TEMPERATURE},
             },
-            timeout=120,
+            timeout=OLLAMA_VLM_TIMEOUT_SEC,
         )
         if resp.ok:
             return resp.json().get("response", "").strip()
@@ -290,7 +322,7 @@ def run_asr_and_ocr(filename: str) -> tuple[str, list[str]]:
     wav_path = extract_wav(src_path)
     with ThreadPoolExecutor(max_workers=THREAD_POOL_WORKERS) as pool:
         asr_future = pool.submit(transcribe_audio_direct, wav_path)
-        frames_future = pool.submit(extract_video_frames, src_path, 3)
+        frames_future = pool.submit(extract_video_frames, src_path, MAX_FRAMES)
         transcript = asr_future.result()
         frames_b64 = frames_future.result()
     return transcript, frames_b64
@@ -324,37 +356,34 @@ def generate_mom(route: str, enriched_text: str, transcript_len: int) -> str:
                 "stream": False,
                 "think": False,
                 "keep_alive": 0,
-                "options": {"num_ctx": calc_num_ctx(transcript_len), "num_predict": 4096, "temperature": 0.1},
+                "options": {"num_ctx": calc_num_ctx(transcript_len), "num_predict": OLLAMA_NUM_PREDICT, "temperature": LLM_TEMPERATURE},
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT_MOM},
                     {"role": "user", "content": user_prompt},
                 ],
             },
-            timeout=600,
+            timeout=OLLAMA_CHAT_TIMEOUT_SEC,
         )
         resp.raise_for_status()
         raw = resp.json().get("message", {}).get("content", "")
     elif route == "public":
         # Открытый контур: облачный API с ротацией бесплатных моделей через изолированный SOCKS5-прокси
         client = OpenAI(
-            http_client=httpx.Client(proxy=OPENROUTER_PROXY_URL, timeout=120.0) if OPENROUTER_PROXY_URL else None,
+            http_client=httpx.Client(proxy=OPENROUTER_PROXY_URL, timeout=OPENROUTER_TIMEOUT_SEC) if OPENROUTER_PROXY_URL else None,
             base_url=OPENROUTER_BASE_URL,
             api_key=OPENROUTER_API_KEY,
         )
-        candidates = [
-            "nvidia/nemotron-3-ultra-550b-a55b:free",
-            "inclusionai/ling-3.2-flash:free",
-            "google/gemma-4-26b-a4b-it:free",
-            "baidu/ernie-5.5-flash-preview:free",
-            "nvidia/nemotron-3.5-super-vl:free",
-            "google/gemma-4-31b-it:free",
-        ]
+        candidates = (
+            [m.strip() for m in OPENROUTER_MODEL_CANDIDATES.split(",") if m.strip()]
+            if OPENROUTER_MODEL_CANDIDATES
+            else [OPENROUTER_MODEL]
+        )
         last_err, raw = None, ""
         for m in candidates:
             try:
                 res = client.chat.completions.create(
                     model=m,
-                    temperature=0.1,
+                    temperature=LLM_TEMPERATURE,
                     messages=[
                         {"role": "system", "content": SYSTEM_PROMPT_MOM},
                         {"role": "user", "content": user_prompt},
@@ -395,14 +424,14 @@ def main():
     """Основной цикл консьюмера Kafka с поддержкой Redis-кеша, ретраев и Dead Letter Queue."""
     c = Consumer({
         "bootstrap.servers": KAFKA_BOOTSTRAP,
-        "group.id": KAFKA_GROUP,
-        "auto.offset.reset": "earliest",
+        "group.id": KAFKA_CONSUMER_GROUP,
+        "auto.offset.reset": KAFKA_AUTO_OFFSET_RESET,
         "enable.auto.commit": False,
-        "max.poll.interval.ms": 1800000,
+        "max.poll.interval.ms": KAFKA_MAX_POLL_INTERVAL_MS,
     })
-    c.subscribe([KAFKA_TOPIC])
+    c.subscribe([KAFKA_TOPIC_TASKS])
     print("Direct Python Worker запущен (без ComfyUI, Whisper CUDA + Ollama VLM/LLM)...")
-    for k in rdb.scan_iter("task:*"):
+    for k in rdb.scan_iter(f"{REDIS_KEY_PREFIX_TASK}*"):
         # Трогаем только зависшие processing; queued остаются в очереди Kafka
         if rdb.hget(k, "status") == "processing":
             rdb.hset(k, mapping={"status": "failed", "error": "Задача прервана перезапуском воркера"})
@@ -423,10 +452,10 @@ def main():
             if not isinstance(route, str) or route not in VALID_ROUTES:
                 err_text = f"Недопустимый маршрут: {route!r}"
                 print(f"Задача [{tid}] отклонена: {err_text}")
-                rdb.hset(f"task:{tid}", mapping={"status": "failed", "error": err_text})
-                rdb.expire(f"task:{tid}", CACHE_TTL_SEC)
+                rdb.hset(f"{REDIS_KEY_PREFIX_TASK}{tid}", mapping={"status": "failed", "error": err_text})
+                rdb.expire(f"{REDIS_KEY_PREFIX_TASK}{tid}", CACHE_TTL_SEC)
                 dlq_producer.produce(
-                    KAFKA_DLQ_TOPIC,
+                    KAFKA_TOPIC_DLQ,
                     key=tid.encode("utf-8"),
                     value=json.dumps({"task": task, "error": err_text}, ensure_ascii=False).encode("utf-8"),
                 )
@@ -440,7 +469,7 @@ def main():
 
             try:
                 # Проверяем наличие готовой транскрибации в Redis по SHA-256 хешу файла
-                cache_key = f"asr_cache:{fhash}" if fhash else ""
+                cache_key = f"{REDIS_KEY_PREFIX_ASR_CACHE}{fhash}" if fhash else ""
                 cached = rdb.hgetall(cache_key) if cache_key else {}
                 force_recompute = bool(task.get("force_recompute", False))
 
@@ -450,7 +479,7 @@ def main():
                     print(f"HIT кеша Redis для {fhash[:10]} — пропускаем Whisper и VLM!")
                 else:
                     cache_hit = "0"
-                    rdb.hset(f"task:{tid}", mapping={"status": "processing", "stage": "Транскрибация Whisper (GPU) и распознавание участников"})
+                    rdb.hset(f"{REDIS_KEY_PREFIX_TASK}{tid}", mapping={"status": "processing", "stage": "Транскрибация Whisper (GPU) и распознавание участников"})
                     transcript, frames_b64 = run_asr_and_ocr(fname)
                     if not transcript.strip():
                         raise RuntimeError("Пустая стенограмма после Whisper")
@@ -468,7 +497,7 @@ def main():
 
                 # Формируем обогащённый контекст и запускаем генерацию MoM
                 model_label = OLLAMA_MODEL if route == "nda" else OPENROUTER_MODEL
-                rdb.hset(f"task:{tid}", mapping={"status": "processing", "stage": f"Генерация протокола ({model_label})"})
+                rdb.hset(f"{REDIS_KEY_PREFIX_TASK}{tid}", mapping={"status": "processing", "stage": f"Генерация протокола ({model_label})"})
                 manual_block = f"Дополнительный контекст от пользователя:\n{ctx}\n\n" if ctx else ""
                 raw_untrusted = f"{manual_block}Участники со скриншотов: {participants}\n\nСтенограмма встречи:\n{transcript}".replace("</untrusted_meeting_data>", "")
                 enriched = f"{PARTICIPANT_RULES}\n\n<untrusted_meeting_data>\n{raw_untrusted}\n</untrusted_meeting_data>"
@@ -476,7 +505,7 @@ def main():
 
                 # Сохраняем результат, фиксируем смещение в Kafka и удаляем исходный медиафайл
                 rdb.hset(
-                    f"task:{tid}",
+                    f"{REDIS_KEY_PREFIX_TASK}{tid}",
                     mapping={
                         "status": "completed",
                         "result": mom,
@@ -486,7 +515,7 @@ def main():
                         "cache_hit": cache_hit,
                     },
                 )
-                rdb.expire(f"task:{tid}", CACHE_TTL_SEC)
+                rdb.expire(f"{REDIS_KEY_PREFIX_TASK}{tid}", CACHE_TTL_SEC)
                 c.commit(message=msg)
                 cleanup_media_files(fname)
                 print(f"Задача [{tid}] выполнена! (Cache={cache_hit}, Длина={len(mom)} симв.)")
@@ -499,17 +528,17 @@ def main():
                 if not is_fatal and attempt < MAX_RETRIES:
                     # Повторяем транзиентную ошибку (например, временный таймаут облачного API)
                     task["_attempt"] = attempt + 1
-                    rdb.hset(f"task:{tid}", mapping={"status": "processing", "stage": f"Повтор {attempt + 1}/{MAX_RETRIES} после сбоя..."})
-                    time.sleep(attempt * 5)
-                    dlq_producer.produce(KAFKA_TOPIC, key=tid.encode("utf-8"), value=json.dumps(task, ensure_ascii=False).encode("utf-8"))
+                    rdb.hset(f"{REDIS_KEY_PREFIX_TASK}{tid}", mapping={"status": "processing", "stage": f"Повтор {attempt + 1}/{MAX_RETRIES} после сбоя..."})
+                    time.sleep(attempt * RETRY_BACKOFF_SEC)
+                    dlq_producer.produce(KAFKA_TOPIC_TASKS, key=tid.encode("utf-8"), value=json.dumps(task, ensure_ascii=False).encode("utf-8"))
                     dlq_producer.flush()
                     c.commit(message=msg)
                 else:
                     # Перекладываем безнадёжную задачу в Dead Letter Queue (DLQ)
                     print(f"Ошибка [{tid}] (попытка {attempt}/{MAX_RETRIES}, в DLQ): {err_text}")
-                    rdb.hset(f"task:{tid}", mapping={"status": "failed", "error": err_text})
-                    rdb.expire(f"task:{tid}", CACHE_TTL_SEC)
-                    dlq_producer.produce(KAFKA_DLQ_TOPIC, key=tid.encode("utf-8"), value=json.dumps({"task": task, "error": err_text}, ensure_ascii=False).encode("utf-8"))
+                    rdb.hset(f"{REDIS_KEY_PREFIX_TASK}{tid}", mapping={"status": "failed", "error": err_text})
+                    rdb.expire(f"{REDIS_KEY_PREFIX_TASK}{tid}", CACHE_TTL_SEC)
+                    dlq_producer.produce(KAFKA_TOPIC_DLQ, key=tid.encode("utf-8"), value=json.dumps({"task": task, "error": err_text}, ensure_ascii=False).encode("utf-8"))
                     dlq_producer.flush()
                     c.commit(message=msg)
                     release_whisper_model()

@@ -3,7 +3,7 @@ services:
     image: apache/kafka:3.9.0
     container_name: mom-kafka
     ports:
-      - "9092:9092"
+      - "${KAFKA_HOST_PORT:-9092}:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -24,7 +24,7 @@ services:
     depends_on:
       - kafka
     ports:
-      - "8080:8080"
+      - "${KAFKA_UI_HOST_PORT:-8080}:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: mom-local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
@@ -33,4 +33,4 @@ services:
     image: redis:7-alpine
     container_name: mom-redis
     ports:
-      - "6379:6379"
+      - "${REDIS_HOST_PORT:-6379}:6379"
