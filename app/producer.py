@@ -123,7 +123,7 @@ async def create_task(
     safe_name = f"{task_id}{ext}"
     target_path = TEMP_MEDIA_DIR / safe_name
 
-    # Потоково сохраняем файл на диск с проверкой лимита 150 МБ и расчётом SHA-256
+    # Потоково сохраняем файл на диск с проверкой лимита 250 МБ и расчётом SHA-256
     hasher = hashlib.sha256()
     total_bytes = 0
     try:

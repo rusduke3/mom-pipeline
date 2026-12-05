@@ -144,7 +144,10 @@ AUTH_BAN_SEC = _optional("AUTH_BAN_SEC", "900", int)
 
 
 # === ЛИМИТЫ ОБРАБОТКИ (безопасные дефолты, [opt]) ===
-MAX_UPLOAD_MB = _optional("MAX_UPLOAD_MB", "150", int)
+MAX_UPLOAD_MB = _optional("MAX_UPLOAD_MB", "250", int)
+# Fail-fast validation: must be > 0
+if MAX_UPLOAD_MB <= 0:
+    raise ConfigError("MAX_UPLOAD_MB must be greater than 0")
 ALLOWED_EXTENSIONS_STR = _optional("ALLOWED_EXTENSIONS",
                                    ".mp4,.mkv,.avi,.mov,.webm,.mp3,.wav,.m4a,.ogg,.flac", str)
 # Разбор csv в set при первом использовании — lazy
