@@ -63,7 +63,7 @@ WHISPER_MODEL_ID = os.getenv("WHISPER_MODEL_ID", str(BASE_DIR / "models" / "whis
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai")
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemma-4-31b-it:free")
-OPENROUTER_PROXY_URL = os.getenv("OPENROUTER_PROXY_URL", "socks5://127.0.0.1:10808")
+OPENROUTER_PROXY_URL = os.getenv("OPENROUTER_PROXY_URL", "http://127.0.0.1:3128")
 
 # === Учётные данные веб-интерфейса (HTTP Basic Auth) ===
 AUTH_USER = os.getenv("WEB_ADMIN_USER", "admin")
