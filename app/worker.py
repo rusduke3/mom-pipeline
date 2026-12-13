@@ -14,6 +14,7 @@ import json
 import time
 import base64
 import threading
+import tempfile
 import subprocess  # nosec B404: используется только для локального вызова ffmpeg через список аргументов
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -32,6 +33,8 @@ if _torch_lib.exists() and hasattr(os, "add_dll_directory"):
 os.environ["PATH"] = str(_torch_lib) + os.pathsep + os.environ.get("PATH", "")
 from faster_whisper import WhisperModel
 
+from app.storage import delete_object_safe, download_file
+
 from app.config import (
     REDIS_URL,
     KAFKA_BOOTSTRAP,
@@ -40,7 +43,6 @@ from app.config import (
     KAFKA_CONSUMER_GROUP,
     KAFKA_MAX_POLL_INTERVAL_MS,
     KAFKA_AUTO_OFFSET_RESET,
-    TEMP_MEDIA_DIR,
     FFMPEG_BIN,
     FFPROBE_BIN,
     OLLAMA_API_BASE,
@@ -88,7 +90,7 @@ rdb = redis.Redis.from_url(REDIS_URL, decode_responses=True)
 dlq_producer = Producer({"bootstrap.servers": KAFKA_BOOTSTRAP})
 
 # Параметры кеширования, ретраев и фильтрации медиафайлов
-NON_RETRYABLE_ERRORS = ("Пустая стенограмма", "Invalid data found", "No such file", "Повреждённый медиафайл")
+NON_RETRYABLE_ERRORS = ("Пустая стенограмма", "Invalid data found", "No such file", "Повреждённый медиафайл", "Недопустимый s3_key")
 AUDIO_EXTS = {".m4a", ".mp3", ".wav", ".ogg", ".flac", ".aac", ".wma"}
 VALID_ROUTES = {"nda", "public"}
 
@@ -139,15 +141,25 @@ def release_whisper_model() -> None:
             print("Whisper выгружен из VRAM.")
 
 
-def cleanup_media_files(filename: str) -> None:
-    """Удаляет исходный медиафайл, извлечённый WAV и временные скриншоты (Zero Media Retention)."""
-    stem = Path(filename).stem
-    for pattern in (filename, f"{stem}.wav", f"{stem}_frame_*.jpg"):
-        for f in TEMP_MEDIA_DIR.glob(pattern):
-            try:
-                f.unlink(missing_ok=True)
-            except OSError:
-                pass
+def _is_valid_s3_key(s3_key: str, task_id: str = "") -> bool:
+    """Проверяет s3_key из Kafka-сообщения: префикс tasks/{task_id}/, без traversal."""
+    if not s3_key or not isinstance(s3_key, str):
+        return False
+    if s3_key.startswith("/") or "\\" in s3_key:
+        return False
+    parts = Path(s3_key).parts
+    if ".." in parts or not Path(s3_key).name:
+        return False
+    expected_prefix = f"tasks/{task_id}/" if task_id else "tasks/"
+    return s3_key.startswith(expected_prefix)
+
+
+def _delete_s3_object(s3_key: str, task_id: str = "") -> None:
+    """Удаляет объект из S3 только при валидном ключе; ошибка не роняет задачу."""
+    if _is_valid_s3_key(s3_key, task_id):
+        delete_object_safe(s3_key)
+    elif s3_key:
+        print(f"Пропуск удаления S3: недопустимый s3_key={s3_key!r}")
 
 
 def extract_wav(src_path: Path) -> Path:
@@ -314,9 +326,13 @@ def extract_participants_vlm(frames_b64: list[str]) -> str:
     return ""
 
 
-def run_asr_and_ocr(filename: str) -> tuple[str, list[str]]:
-    """Параллельно извлекает аудиодорожку через Whisper (GPU) и кадры через ffmpeg (CPU)."""
-    src_path = (TEMP_MEDIA_DIR / filename).resolve()
+def run_asr_and_ocr(src_path: Path) -> tuple[str, list[str]]:
+    """Параллельно извлекает аудиодорожку через Whisper (GPU) и кадры через ffmpeg (CPU).
+
+    src_path — локальный файл внутри TemporaryDirectory воркера; WAV и кадры
+    создаются рядом с ним и удаляются вместе с временной папкой.
+    """
+    src_path = Path(src_path).resolve()
     if not src_path.exists():
         raise FileNotFoundError(f"No such file: {src_path}")
     wav_path = extract_wav(src_path)
@@ -446,6 +462,7 @@ def main():
             tid = task.get("task_id", "")
             route = task.get("route")
             fname = task.get("filename", "")
+            s3_key = task.get("s3_key", "")
             fhash, ctx = task.get("file_hash", ""), task.get("meeting_context", "")
 
             # Строгая валидация маршрута: неизвестный контур сразу в DLQ без ретраев
@@ -461,8 +478,8 @@ def main():
                 )
                 dlq_producer.flush()
                 c.commit(message=msg)
-                if fname:
-                    cleanup_media_files(fname)
+                # Финальный DLQ: объект больше не нужен, удаляем из S3.
+                _delete_s3_object(s3_key, tid)
                 continue
 
             print(f"\nЗадача [{tid}] | Контур: {route.upper()} | Hash: {fhash[:10]}")
@@ -480,7 +497,15 @@ def main():
                 else:
                     cache_hit = "0"
                     rdb.hset(f"{REDIS_KEY_PREFIX_TASK}{tid}", mapping={"status": "processing", "stage": "Транскрибация Whisper (GPU) и распознавание участников"})
-                    transcript, frames_b64 = run_asr_and_ocr(fname)
+                    if not _is_valid_s3_key(s3_key, tid):
+                        raise RuntimeError(f"Недопустимый s3_key: {s3_key!r}")
+                    # Изолированная временная папка: гарантированно очищается после
+                    # ffmpeg/Whisper, даже при ошибке. При cache-hit выше скачивание
+                    # не выполняется вовсе.
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        local_path = Path(tmp_dir) / Path(s3_key).name
+                        download_file(s3_key, local_path)
+                        transcript, frames_b64 = run_asr_and_ocr(local_path)
                     if not transcript.strip():
                         raise RuntimeError("Пустая стенограмма после Whisper")
 
@@ -503,7 +528,7 @@ def main():
                 enriched = f"{PARTICIPANT_RULES}\n\n<untrusted_meeting_data>\n{raw_untrusted}\n</untrusted_meeting_data>"
                 mom = generate_mom(route, enriched, len(transcript))
 
-                # Сохраняем результат, фиксируем смещение в Kafka и удаляем исходный медиафайл
+                # Сохраняем результат, фиксируем смещение в Kafka и удаляем объект из S3
                 rdb.hset(
                     f"{REDIS_KEY_PREFIX_TASK}{tid}",
                     mapping={
@@ -517,7 +542,8 @@ def main():
                 )
                 rdb.expire(f"{REDIS_KEY_PREFIX_TASK}{tid}", CACHE_TTL_SEC)
                 c.commit(message=msg)
-                cleanup_media_files(fname)
+                # Успех: объект в S3 больше не нужен. Ошибка удаления не роняет задачу.
+                _delete_s3_object(s3_key, tid)
                 print(f"Задача [{tid}] выполнена! (Cache={cache_hit}, Длина={len(mom)} симв.)")
 
             except Exception as e:
@@ -530,6 +556,7 @@ def main():
                     task["_attempt"] = attempt + 1
                     rdb.hset(f"{REDIS_KEY_PREFIX_TASK}{tid}", mapping={"status": "processing", "stage": f"Повтор {attempt + 1}/{MAX_RETRIES} после сбоя..."})
                     time.sleep(attempt * RETRY_BACKOFF_SEC)
+                    # Промежуточный ретрай: объект в S3 НЕ удаляем, task с s3_key повторно уходит в KAFKA_TOPIC_TASKS.
                     dlq_producer.produce(KAFKA_TOPIC_TASKS, key=tid.encode("utf-8"), value=json.dumps(task, ensure_ascii=False).encode("utf-8"))
                     dlq_producer.flush()
                     c.commit(message=msg)
@@ -542,7 +569,8 @@ def main():
                     dlq_producer.flush()
                     c.commit(message=msg)
                     release_whisper_model()
-                    cleanup_media_files(fname)
+                    # Финальный DLQ: объект в S3 удаляем только здесь (и при успехе выше).
+                    _delete_s3_object(s3_key, tid)
     finally:
         # Гарантированная выгрузка модели при остановке воркера
         release_whisper_model()

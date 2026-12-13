@@ -7,6 +7,7 @@ def print(*args, **kwargs):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     _orig_print(f"[{ts}]", *args, **kwargs)
 
+import asyncio
 import os
 import json
 import uuid
@@ -41,6 +42,7 @@ from app.config import (
     REDIS_KEY_PREFIX_AUTH_FAIL,
     REDIS_KEY_PREFIX_AUTH_BAN,
 )
+from app.storage import delete_object_safe, upload_file
 
 # Ограничения на размер и формат загружаемых записей встреч
 MAX_FILE_SIZE_MB = MAX_UPLOAD_MB
@@ -118,16 +120,22 @@ async def create_task(
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Неподдерживаемый формат: {ext}")
 
+    # Оригинальное имя — только basename для логов/UI, никогда не путь на диске.
+    original_filename = Path(file.filename or "").name
+
     # Генерируем безопасное имя файла на базе UUID для защиты от Path Traversal
     task_id = uuid.uuid4().hex
     safe_name = f"{task_id}{ext}"
-    target_path = TEMP_MEDIA_DIR / safe_name
+    s3_key = f"tasks/{task_id}/{safe_name}"
+    # Spool-файл: временная локальная копия только на время приёма и загрузки в S3.
+    spool_path = TEMP_MEDIA_DIR / f"{task_id}.upload"
 
-    # Потоково сохраняем файл на диск с проверкой лимита 250 МБ и расчётом SHA-256
+    # Потоково сохраняем файл во spool с проверкой лимита 250 МБ и расчётом SHA-256.
+    # Файл целиком в RAM не загружается: читаем чанками UPLOAD_CHUNK_SIZE.
     hasher = hashlib.sha256()
     total_bytes = 0
     try:
-        with target_path.open("wb") as buf:
+        with spool_path.open("wb") as buf:
             while chunk := file.file.read(UPLOAD_CHUNK_SIZE):
                 total_bytes += len(chunk)
                 if total_bytes > MAX_FILE_SIZE_BYTES:
@@ -138,27 +146,66 @@ async def create_task(
                 hasher.update(chunk)
                 buf.write(chunk)
     except Exception:
-        target_path.unlink(missing_ok=True)
+        # Откат при превышении лимита или любой ошибке чтения: spool удаляем,
+        # объект в S3 ещё не создавался.
+        spool_path.unlink(missing_ok=True)
         raise
 
     file_hash = hasher.hexdigest()
 
-    # Регистрируем задачу в Redis и публикуем сообщение в топик Kafka
+    # Загружаем spool в S3 (Garage). boto3 блокирующий — уводим в threadpool,
+    # чтобы не блокировать event loop FastAPI. Spool удаляем в finally.
+    try:
+        await asyncio.to_thread(upload_file, spool_path, s3_key)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Не удалось загрузить файл в хранилище",
+        ) from exc
+    finally:
+        spool_path.unlink(missing_ok=True)
+
+    # Регистрируем задачу в Redis и публикуем сообщение в топик Kafka.
+    # В Kafka передаём s3_key и оригинальное имя вместо локального пути:
+    # Producer на Linux и Worker на Windows не имеют общей файловой системы.
     payload = {
         "task_id": task_id,
-        "filename": safe_name,
+        "s3_key": s3_key,
+        "filename": original_filename or safe_name,
         "file_hash": file_hash,
         "route": route,
         "meeting_context": (meeting_context or "").strip(),
         "force_recompute": bool(force_recompute),
     }
-    rdb.hset(f"{REDIS_KEY_PREFIX_TASK}{task_id}", mapping={"status": "queued", "route": route, "stage": "В очереди Kafka"})
-    kafka_producer.produce(
-        KAFKA_TOPIC_TASKS,
-        key=task_id.encode("utf-8"),
-        value=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+    rdb.hset(
+        f"{REDIS_KEY_PREFIX_TASK}{task_id}",
+        mapping={
+            "status": "queued",
+            "route": route,
+            "stage": "В очереди Kafka",
+            "s3_key": s3_key,
+            "filename": payload["filename"],
+            "file_hash": file_hash,
+        },
     )
-    kafka_producer.flush()
+    try:
+        kafka_producer.produce(
+            KAFKA_TOPIC_TASKS,
+            key=task_id.encode("utf-8"),
+            value=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        )
+        remaining = kafka_producer.flush()
+        if remaining > 0:
+            raise RuntimeError(f"Kafka flush: осталось {remaining} сообщений")
+    except Exception as exc:
+        # Откат: задача в очередь не встала — удаляем объект из S3 и запись Redis,
+        # иначе объект останется сиротой, а задача — вечно в статусе queued.
+        await asyncio.to_thread(delete_object_safe, s3_key)
+        rdb.delete(f"{REDIS_KEY_PREFIX_TASK}{task_id}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Не удалось поставить задачу в очередь",
+        ) from exc
     return {"task_id": task_id, "status": "queued", "file_hash": file_hash[:12]}
 
 

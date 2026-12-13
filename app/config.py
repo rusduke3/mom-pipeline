@@ -48,12 +48,24 @@ KAFKA_TOPIC_DLQ   = _require("KAFKA_TOPIC_DLQ", str)
 KAFKA_CONSUMER_GROUP = _require("KAFKA_CONSUMER_GROUP", str)
 REDIS_URL         = _require("REDIS_URL", str)
 
+# === S3-совместимое объектное хранилище (Garage) — [crit] ===
+# 12-Factor: endpoint/регион/бакет/ключи — только из окружения, без хардкода.
+# Producer (Linux RUSDUKE-SRV) и Worker (Windows GPU) используют один бакет.
+S3_ENDPOINT_URL      = _require("S3_ENDPOINT_URL", str)
+S3_REGION            = _require("S3_REGION", str)
+S3_BUCKET            = _require("S3_BUCKET", str)
+S3_ACCESS_KEY_ID     = _require("S3_ACCESS_KEY_ID", str)
+S3_SECRET_ACCESS_KEY = _require("S3_SECRET_ACCESS_KEY", str)
+
 # [opt] Настройки консьюмера Kafka
 KAFKA_MAX_POLL_INTERVAL_MS = _optional("KAFKA_MAX_POLL_INTERVAL_MS", "1800000", int)
 KAFKA_AUTO_OFFSET_RESET  = _optional("KAFKA_AUTO_OFFSET_RESET", "earliest", str)
 
 
 # === Локальные пути — [crit] ===
+# TEMP_MEDIA_DIR — только spool-каталог Producer на время приёма UploadFile
+# и загрузки в S3. Worker общий каталог больше не использует: скачивает
+# объект в изолированный tempfile.TemporaryDirectory() (см. app/worker.py).
 TEMPDIR_RAW = _optional("TEMP_MEDIA_DIR", "tmp_media", str)
 # Путь считаем относительно BASE_DIR, если передан не абсолютный
 TEMP_MEDIA_DIR = (BASE_DIR / TEMPDIR_RAW) if not Path(TEMPDIR_RAW).is_absolute() else Path(TEMPDIR_RAW)
