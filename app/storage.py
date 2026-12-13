@@ -6,7 +6,7 @@
 
 Garage доступен по IP без wildcard-DNS, поэтому обязателен path-style
 addressing и подпись s3v4:
-    Config(signature_version="s3v4", s3={"addressing_style": "path"})
+    Config(signature_version="s3v4", s3={"addressing_style": S3_ADDRESSING_STYLE})
 
 Функции синхронные (блокирующий сетевой IO): в async Producer их нужно
 вызывать через asyncio.to_thread, в синхронном Worker — напрямую.
@@ -23,6 +23,7 @@ from botocore.exceptions import ClientError
 
 from app.config import (
     S3_ACCESS_KEY_ID,
+    S3_ADDRESSING_STYLE,
     S3_BUCKET,
     S3_ENDPOINT_URL,
     S3_REGION,
@@ -50,7 +51,7 @@ def get_s3_client():
                 aws_secret_access_key=S3_SECRET_ACCESS_KEY,
                 config=BotoConfig(
                     signature_version="s3v4",
-                    s3={"addressing_style": "path"},
+                    s3={"addressing_style": S3_ADDRESSING_STYLE},
                     request_checksum_calculation="when_required",
                     response_checksum_validation="when_required",
                 ),

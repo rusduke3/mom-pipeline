@@ -27,6 +27,7 @@ from app.config import (
     KAFKA_BOOTSTRAP,
     KAFKA_TOPIC_TASKS,
     REDIS_URL,
+    S3_PREFIX,
     TEMP_MEDIA_DIR,
     WEB_ADMIN_USER,
     WEB_ADMIN_PASSWORD,
@@ -126,7 +127,7 @@ async def create_task(
     # Генерируем безопасное имя файла на базе UUID для защиты от Path Traversal
     task_id = uuid.uuid4().hex
     safe_name = f"{task_id}{ext}"
-    s3_key = f"tasks/{task_id}/{safe_name}"
+    s3_key = f"{S3_PREFIX}/{task_id}/{safe_name}"
     # Spool-файл: временная локальная копия только на время приёма и загрузки в S3.
     spool_path = TEMP_MEDIA_DIR / f"{task_id}.upload"
 

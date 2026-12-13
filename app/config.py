@@ -57,6 +57,11 @@ S3_BUCKET            = _require("S3_BUCKET", str)
 S3_ACCESS_KEY_ID     = _require("S3_ACCESS_KEY_ID", str)
 S3_SECRET_ACCESS_KEY = _require("S3_SECRET_ACCESS_KEY", str)
 
+# [opt] Префикс ключей объектов в бакете (используется producer.py и worker.py)
+S3_PREFIX = _optional("S3_PREFIX", "tasks", str)
+# [opt] Стиль адресации S3 (path/virtual) — для Garage без wildcard-DNS нужен path
+S3_ADDRESSING_STYLE = _optional("S3_ADDRESSING_STYLE", "path", str)
+
 # [opt] Настройки консьюмера Kafka
 KAFKA_MAX_POLL_INTERVAL_MS = _optional("KAFKA_MAX_POLL_INTERVAL_MS", "1800000", int)
 KAFKA_AUTO_OFFSET_RESET  = _optional("KAFKA_AUTO_OFFSET_RESET", "earliest", str)
